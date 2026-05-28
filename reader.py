@@ -23,7 +23,7 @@ PTR_GLOBAL = 0x4642D8           # virtual addr of the dword -> active bike struc
 STRUCT_LEN = 0x340              # bytes of struct to stream (208 dwords)
 NDW = STRUCT_LEN // 4
 RIVAL_STRIDE = 0x32C            # 14-slot rider array: rider[n] = player_phys - n*0x32C
-N_RIVALS = 13
+N_RIVALS = 14                   # slot 14 is where cops live (idx 15+ when populated)
 RAM = 128 * 1024 * 1024
 
 # ---------------------------- mach memory access ----------------------------

@@ -51,6 +51,10 @@
   .rival::after { content:''; position:absolute; left:1px; top:-3px; border:4px solid transparent; border-left-color:var(--muted); }
   .rival.ahead { background:#58a6ff; } .rival.ahead::after { border-left-color:#58a6ff; }
   .rival.crashed { opacity:.35; }
+  /* Cops (rider idx >= 14, i.e. Ortega and friends) get a blue/red cherry-top blink. */
+  @keyframes copblink { 0%,49% { background:#58a6ff } 50%,100% { background:var(--warn) } }
+  .rival.cop { height:3px; animation: copblink .25s steps(1,end) infinite; box-shadow:0 0 4px currentColor; }
+  .rival.cop::after { border-left-color: transparent; }   /* hide rank arrow on cops; the bar does the talking */
   .rival .lbl { position:absolute; left:14px; top:-7px; font-size:9px; color:inherit; }
   #cal { position:absolute; bottom:6px; left:5px; right:5px; display:flex; flex-direction:column; gap:3px; }
   #cal button { font-size:9px; padding:2px 0; }
@@ -67,7 +71,6 @@
   <div class="t" style="top:4px">AHEAD</div>
   <div class="t" style="bottom:4px">BEHIND</div>
   <div id="me" style="bottom:50%"></div>
-  <div id="radar-scale" style="position:absolute;bottom:46%;right:4px;font-size:9px;color:var(--muted)"></div>
 </div>
 
 <div id="interp"></div>
@@ -88,12 +91,12 @@
    ============================================================================ */
 const GROUPS = [
   ['Motion', [
-    [0xEC,  'speed',                      'uni'],  // forward speed (near-copy at 0x108)
-    [0x2E8, 'forward speed (≈0xEC)',       'uni'],  // ~identical to 0xEC (corr 1.0, +24)
+    [0xEC,  'speed A',                    'uni'],  // forward speed (near-copy at 0x108)
+    [0x2E8, 'speed B',                    'uni'],  // ~identical to 0xEC (corr 1.0, +24)
     [0x15C, 'speed (coarse)',             'uni'],  // tracks speed (r=0.93), ≈ 0xEC/326 — low-res flavor
     [0x114, 'throttle/brake',             'bi'],   // player accel/brake input level
-    [0x23C, 'gear (0 = 1st)',             'num'],  // current gear
-    [0xF0,  'lateral velocity (L/R)',     'bi'],   // instantaneous sideways speed (copy at 0x104)
+    [0x23C, 'gear (0 = 1st)',             'uni'],  // current gear — bar restored
+    [0xF0,  'turning',                    'bi'],   // instantaneous sideways speed (copy at 0x104)
     [0x10C, 'net lateral movement',       'bi'],   // bounded ±~2500; not a clean integral of 0xF0
     [0xD4,  'lateral pos?',               'bi'],   // lateral-ish; does NOT saturate at the road edge
     [0xF4,  'vertical vel (hills/jumps)', 'bi'],   // + uphill / − downhill; spikes on jumps
@@ -104,10 +107,10 @@ const GROUPS = [
   ]],                                              //   NOT braking; amplified ~5x while oil timer 0x298 is active
   ['Steering', [
     [0x128, 'road bend',                  'bi'],   // track curvature pushing the rider (±50, scales w/ speed)
-    [0x130, 'bend push force',            'bi'],   // ≈ bend/351 (r=0.76) — lateral push the bend produces
-    [0x60,  'turning state',              'bi'],   // L/R turn input/state (copy at 0x6C)
-    [0x5C,  'hard-turn force',            'bi'],   // stepped; engages on hard turns only (copy at 0x68)
-    [0x118, 'lateral/lean',               'bi'],
+    [0x130, 'bend push',                  'bi'],   // ≈ bend/351 (r=0.76) — lateral push the bend produces
+    [0x60,  'turning A',                  'bi'],   // L/R turn input/state (copy at 0x6C)
+    [0x118, 'turning B',                  'bi'],
+    [0x5C,  'hard-turn state',            'bi'],   // stepped; engages on hard turns only (copy at 0x68)
   ]],
   ['Lean', [
     [0x288, 'lean (lead)',                'bi'],   // 0x288 leads 0x28C by ~1 frame
@@ -121,13 +124,13 @@ const GROUPS = [
   ['Status', [
     [0x2F0, 'health',                     'uni'],  // mirrored at 0x2EC
     [0x2F4, 'crash state',                'num'],  // 0 = upright
-    [0x328, 'rider index',                'num'],  // 0 = player (calibration anchor)
+    // 0x328 = rider index — always 0 for player, omitted from HUD
   ]],
   ['Track distance (frontier #1)', [
-    [0x1C,  'track distance (fwd)',       'num'],  // cumulative odometer, monotonic (copies 0x30/0x44/0x134/0x138)
+    [0x1C,  'track distance',             'num'],  // cumulative odometer, monotonic
+    [0x30,  'distance A',                 'num'],  // ≈ +0x1C (torn-read copy)
+    [0x310, 'distance B',                 'num'],  // odometer with a fixed offset from +0x1C
     [0x308, 'segment progress',           'num'],  // sawtooth — resets each track segment, not overall progress
-    [0x30,  'distance (copy)',            'num'],
-    [0x310, 'distance D',                 'num'],
   ]],
   // Timers (raw monotonic counters): +0xC and +0x10. Not gauged; they only ramp.
   // Open frontier: the remaining ~28 active dwords (AI/animation/render internals) — bring
@@ -216,17 +219,18 @@ function updateStrip(dist, rivals /*, ignored */) {
   $('me').style.outline = '';   // clear any leftover "no segments" hint
 
   // Compute max |rival.dist - dist| among valid rivals to drive auto-zoom.
-  const valid = (rivals || []).filter(r => r && r.dist != null && r.dist > 0 && r.idx >= 0 && r.idx <= 13);
+  const valid = (rivals || []).filter(r => r && r.dist != null && r.dist > 0 && r.idx >= 0 && r.idx <= 30);
   let want = RADAR_MIN_SCALE;
   for (const r of valid) want = Math.max(want, Math.abs(r.dist - dist));
 
   // Hysteresis: zoom out instantly (so rivals never clip off-edge), zoom in slowly.
-  // Also add 15% headroom so markers don't sit exactly at the edge.
+  // But if target is DRAMATICALLY smaller (rivals all suddenly bunched — i.e. race restart),
+  // snap straight to target instead of taking ~3s to glide there.
+  // 15% headroom so markers don't sit exactly at the edge.
   const target = want * 1.15;
-  if (radarScale == null) radarScale = target;
-  else if (target > radarScale) radarScale = target;          // expand immediately
-  else radarScale = radarScale * 0.97 + target * 0.03;        // contract gently
-  $('radar-scale').textContent = '±' + Math.round(radarScale);
+  if (radarScale == null || target > radarScale) radarScale = target;     // first frame / expand
+  else if (target < radarScale * 0.25) radarScale = target;                // race-start snap-in
+  else radarScale = radarScale * 0.97 + target * 0.03;                     // gentle contract
 
   // Place each rival: bottom% = 50% + (delta / radarScale) * 50%
   const strip = $('strip');
@@ -242,7 +246,11 @@ function updateStrip(dist, rivals /*, ignored */) {
     const pct = 50 + (delta / radarScale) * 50;
     el.style.bottom = pct + '%';
     el.style.display = '';
-    el.className = 'rival' + (delta > 0 ? ' ahead' : '') + (r.crash ? ' crashed' : '');
+    // Cops live in slot 14 of the rider array with idx >= 15 (Ortega = 15; confirmed via
+    // find_cops.py: cop struct at player_phys - 14*0x32C, just 81 +0x1C units ahead of player
+    // when paused with one beside us). Slots 1-13 are the 13 named bike riders (idx 1-14 each).
+    const isCop = r.idx >= 15;
+    el.className = 'rival' + (delta > 0 ? ' ahead' : '') + (r.crash ? ' crashed' : '') + (isCop ? ' cop' : '');
     el.querySelector('.lbl').textContent = r.idx;
   }
   // hide any marker for a slot we didn't get this frame
