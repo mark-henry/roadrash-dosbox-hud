@@ -28,6 +28,10 @@
   .bn { position:absolute; top:0; bottom:0; right:50%; background:var(--neg); }
   .bp { position:absolute; top:0; bottom:0; left:50%; background:var(--pos2); }
   .crash-on { color:var(--warn); font-weight:700; }
+  .wflash .fill { background:var(--warn); }
+  .wflash .val { color:var(--warn); }
+  @keyframes wfade { from { opacity:1 } to { opacity:0 } }
+  .wpeak { position:absolute; top:-1px; bottom:-1px; width:2px; background:#e3b341; }
   table { border-collapse:collapse; font-size:12px; width:100%; }
   th { text-align:right; color:var(--muted); font-weight:600; cursor:pointer; padding:2px 8px;
        border-bottom:1px solid var(--line); user-select:none; }
@@ -41,8 +45,13 @@
   #strip .finish { position:absolute; top:0; left:0; right:0; height:2px; background:var(--warn); }
   #strip .start  { position:absolute; bottom:0; left:0; right:0; height:2px; background:var(--muted); }
   #strip .t { position:absolute; left:5px; font-size:9px; color:var(--muted); letter-spacing:.06em; }
-  #me { position:absolute; left:0; right:0; height:3px; background:var(--pos); transition:bottom .08s linear; }
-  #me::after { content:''; position:absolute; right:1px; top:-4px; border:5px solid transparent; border-right-color:var(--pos); }
+  #me { position:absolute; left:-3px; right:-3px; height:5px; background:var(--pos); z-index:5; }
+  #me::after { content:'▶'; position:absolute; right:-12px; top:-7px; color:var(--pos); font-size:14px; line-height:1; }
+  .rival { position:absolute; left:0; right:0; height:1px; background:var(--muted); }
+  .rival::after { content:''; position:absolute; left:1px; top:-3px; border:4px solid transparent; border-left-color:var(--muted); }
+  .rival.ahead { background:#58a6ff; } .rival.ahead::after { border-left-color:#58a6ff; }
+  .rival.crashed { opacity:.35; }
+  .rival .lbl { position:absolute; left:14px; top:-7px; font-size:9px; color:inherit; }
   #cal { position:absolute; bottom:6px; left:5px; right:5px; display:flex; flex-direction:column; gap:3px; }
   #cal button { font-size:9px; padding:2px 0; }
 </style>
@@ -51,24 +60,19 @@
   <h2 style="border:0;margin:0">Road Rash — live telemetry</h2>
   <button id="mark">MARK: off</button>
   <button id="reset">reset peaks</button>
-  <button id="setStart">⤓ set start</button>
-  <button id="setFin">⤒ set finish</button>
   <span id="err"></span>
 </div>
 
-<div id="strip" title="track progress (0x1C odometer)">
-  <div class="finish"></div><div class="t" style="top:4px">FIN</div>
-  <div class="start"></div><div class="t" style="bottom:4px">START</div>
-  <div id="me" style="bottom:0"></div>
+<div id="strip" title="radar — player at center, rivals positioned by +0x1C delta">
+  <div class="t" style="top:4px">AHEAD</div>
+  <div class="t" style="bottom:4px">BEHIND</div>
+  <div id="me" style="bottom:50%"></div>
+  <div id="radar-scale" style="position:absolute;bottom:46%;right:4px;font-size:9px;color:var(--muted)"></div>
 </div>
 
 <div id="interp"></div>
-
-<h2>Discovery — every dword (click a header to sort; hunt the slip field while screeching)</h2>
-<table id="disc"><thead><tr>
-  <th data-k="off">offset</th><th data-k="cur">current</th>
-  <th data-k="min">min</th><th data-k="max">max</th><th data-k="range">range ▾</th>
-</tr></thead><tbody></tbody></table>
+<h2 id="watchH" style="display:none">Watch — extra EXE-virtual dwords</h2>
+<div id="watch"></div>
 
 <script>
 /* ============================================================================
@@ -93,6 +97,7 @@ const GROUPS = [
     [0x10C, 'net lateral movement',       'bi'],   // bounded ±~2500; not a clean integral of 0xF0
     [0xD4,  'lateral pos?',               'bi'],   // lateral-ish; does NOT saturate at the road edge
     [0xF4,  'vertical vel (hills/jumps)', 'bi'],   // + uphill / − downhill; spikes on jumps
+    [0x12C, 'camera Y (on-screen height)','bi'],
   ]],
   ['Slip / screech', [
     [0x164, 'slip meter',                 'meter'],// tire screech when > ~50 (SLIP_THRESH); slide-specific,
@@ -111,6 +116,7 @@ const GROUPS = [
   ['Terrain & hazards', [
     [0x158, 'rough terrain (off-road)',   'uni'],  // ~0 on road, 20–30 off-road (triplet 0x24/38/4C fires too)
     [0x298, 'oil timer (slip-vuln)',      'uni'],  // set ~117 on oil contact, ticks down ~1/frame (~1.6s); cuts grip
+    [0xFC,  'crashing / bumps?',          'bi'],
   ]],
   ['Status', [
     [0x2F0, 'health',                     'uni'],  // mirrored at 0x2EC
@@ -123,16 +129,14 @@ const GROUPS = [
     [0x30,  'distance (copy)',            'num'],
     [0x310, 'distance D',                 'num'],
   ]],
-  ['Misc — active unknowns (watching for surprises)', [
-    [0xC,'timer','uni'], [0x10,'timer','bi'],   // raw monotonic timers; the "halting" was HUD stream hiccups, not the data
-    [0x14,'+0x14','uni'], [0x18,'+0x18','uni'], [0x84,'+0x84','bi'], [0x88,'+0x88','uni'], [0xA0,'+0xA0','bi'], [0xA4,'+0xA4','uni'], [0xB0,'+0xB0','uni'], [0xB4,'+0xB4','uni'], [0xB8,'+0xB8','uni'], [0xC0,'+0xC0','uni'], [0xC8,'+0xC8','uni'], [0xCC,'+0xCC','uni'], [0xD8,'+0xD8','uni'], [0xFC,'+0xFC','bi'], [0x11C,'+0x11C','bi'], [0x12C,'+0x12C','bi'], [0x154,'+0x154','uni'], [0x160,'+0x160','uni'], [0x17C,'+0x17C','uni'], [0x244,'+0x244','uni'], [0x278,'+0x278','uni'], [0x2F8,'+0x2F8','uni'], [0x30C,'+0x30C','uni'],
-  ]],
+  // Timers (raw monotonic counters): +0xC and +0x10. Not gauged; they only ramp.
+  // Open frontier: the remaining ~28 active dwords (AI/animation/render internals) — bring
+  // them back as gauges with `--watch` or by re-adding to GROUPS as discovery is needed.
 ];
 
 const $ = (id) => document.getElementById(id);
-const hex = (o) => '+0x' + o.toString(16).toUpperCase();
 const SLIP_THRESH = 50, SLIP_MAX = 120;   // slip-meter screech threshold & full-scale
-let N = 0, peak = [], lo = [], hi = [], started = false, sortKey = 'range', sortDir = -1;
+let N = 0, peak = [];
 
 // build interpreted rows
 const interp = $('interp');
@@ -150,46 +154,102 @@ for (const [title, rows] of GROUPS) {
 }
 const KNOWN = Object.fromEntries(GROUPS.flatMap(([, r]) => r).map(([o, l, k]) => [o, [l, k]]));
 
-function initArrays(n) {
-  N = n; peak = Array(n).fill(0); lo = Array(n).fill(Infinity); hi = Array(n).fill(-Infinity);
-  const tb = $('disc').querySelector('tbody');
-  tb.innerHTML = '';
-  for (let i = 0; i < n; i++) {
-    const tr = document.createElement('tr'); tr.id = 'r' + i;
-    tr.innerHTML = `<td>${hex(i * 4)}</td><td id="c${i}"></td><td id="lo${i}"></td><td id="hi${i}"></td><td id="rg${i}"></td>`;
-    tb.appendChild(tr);
-  }
-}
-function resetPeaks() { peak.fill(0); lo.fill(Infinity); hi.fill(-Infinity); }
-$('reset').onclick = resetPeaks;
+function initArrays(n) { N = n; peak = Array(n).fill(0); }
+$('reset').onclick = () => peak.fill(0);
 
 let markOn = false;
 $('mark').onclick = () => { markOn = !markOn; fetch('/mark?v=' + (markOn ? 1 : 0));
   $('mark').textContent = 'MARK: ' + (markOn ? 'ON' : 'off'); $('mark').className = markOn ? 'on' : ''; };
 
-$('disc').querySelectorAll('th').forEach(th => th.onclick = () => {
-  const k = th.dataset.k; sortDir = (sortKey === k) ? -sortDir : -1; sortKey = k; resort();
-});
-function resort() {
-  const tb = $('disc').querySelector('tbody');
-  const key = (i) => sortKey === 'off' ? i : sortKey === 'cur' ? Math.abs(cur[i] || 0)
-            : sortKey === 'min' ? lo[i] : sortKey === 'max' ? hi[i] : (hi[i] - lo[i]);
-  const order = [...Array(N).keys()].sort((a, b) => (key(a) - key(b)) * sortDir);
-  for (const i of order) tb.appendChild($('r' + i));
+let cur = [];
+
+// Friendly names for known EXE-virtual addresses (see commentary in GROUPS at top).
+const WATCH_NAMES = {
+  '0x46AB54': 'segment counter (chunky, not smooth)', // jumps at some events; not a smooth countdown
+  '0x46AE4C': 'per-track constant',                   // changes between tracks; used as a race-start signal
+  '0x4B8A18': 'cash',                                 // verified via known cheat-table addr
+};
+
+// Watch panel: each entry gets a uni bar auto-scaled to first-seen value × 2 (so a typical
+// reading sits near 50% and ANY change is visually obvious). Min/max peak-hold yellow tick;
+// row flashes red on change so you can't miss it even while looking elsewhere.
+const W = {};   // key -> {scale, min, max, last, prev, flashUntil}
+function ensureWatchRow(key) {
+  if (document.getElementById('w_' + key)) return;
+  const row = document.createElement('div'); row.className = 'g'; row.id = 'w_' + key;
+  const name = WATCH_NAMES[key] ? `${WATCH_NAMES[key]} <small>${key}</small>` : key;
+  row.innerHTML = `<span class="lbl"><b>${name}</b></span>
+    <div class="track" style="position:relative"><div class="fill" id="wf_${key}"></div><div class="wpeak" id="wp_${key}"></div></div>
+    <span class="val" id="wv_${key}"></span>`;
+  $('watch').appendChild(row);
+}
+function renderWatch(watch) {
+  $('watchH').style.display = '';
+  const now = performance.now();
+  for (const k in watch) {
+    const v = watch[k]; if (v == null) continue;
+    ensureWatchRow(k);
+    let s = W[k];
+    if (!s) { s = W[k] = {scale: Math.max(Math.abs(v) * 2, 100), min: v, max: v, last: v}; }
+    if (v !== s.last) { s.flashUntil = now + 600; s.last = v; }
+    if (v < s.min) s.min = v;
+    if (v > s.max) s.max = v;
+    const pct = Math.max(0, Math.min(100, Math.abs(v) / s.scale * 100));
+    document.getElementById('wf_' + k).style.width = pct + '%';
+    // peak-hold tick = max ever seen
+    document.getElementById('wp_' + k).style.left = Math.max(0, Math.min(100, Math.abs(s.max) / s.scale * 100)) + '%';
+    document.getElementById('wv_' + k).textContent = v + (s.min !== s.max ? `  (${s.min}…${s.max})` : '');
+    document.getElementById('w_' + k).className = 'g' + (s.flashUntil > now ? ' wflash' : '');
+  }
 }
 
-let cur = [], frame = 0;
-
-// vertical track-progress strip — uses +0x1C odometer; calibrate start/finish (persisted)
+// Radar strip — player pinned at center, rivals fan out based on (rival.dist - player.dist)
+// in +0x1C units. No reliance on track-length or segment counters (those turned out to be
+// unreliable as live signals); we only need rivals' odometers, which have always worked.
+// Scale auto-zooms to the most-extreme rival distance; mild hysteresis avoids jitter.
 const DIST = 0x1C / 4;
-let startD = localStorage.ttStart ? +localStorage.ttStart : null;
-let finD   = localStorage.ttFin   ? +localStorage.ttFin   : null;
-$('setStart').onclick = () => { startD = cur[DIST]; localStorage.ttStart = startD; };
-$('setFin').onclick   = () => { finD   = cur[DIST]; localStorage.ttFin   = finD; };
-function updateStrip(dist) {
-  if (startD == null || finD == null || finD === startD) { $('me').style.bottom = '0'; return; }
-  const p = Math.max(0, Math.min(1, (dist - startD) / (finD - startD)));
-  $('me').style.bottom = (p * 100) + '%';
+let radarScale = null;        // current radar half-range, in +0x1C units (each direction)
+const RADAR_MIN_SCALE = 1000; // never zoom in tighter than this
+
+function updateStrip(dist, rivals /*, ignored */) {
+  if (dist == null) return;
+  $('me').style.outline = '';   // clear any leftover "no segments" hint
+
+  // Compute max |rival.dist - dist| among valid rivals to drive auto-zoom.
+  const valid = (rivals || []).filter(r => r && r.dist != null && r.dist > 0 && r.idx >= 0 && r.idx <= 13);
+  let want = RADAR_MIN_SCALE;
+  for (const r of valid) want = Math.max(want, Math.abs(r.dist - dist));
+
+  // Hysteresis: zoom out instantly (so rivals never clip off-edge), zoom in slowly.
+  // Also add 15% headroom so markers don't sit exactly at the edge.
+  const target = want * 1.15;
+  if (radarScale == null) radarScale = target;
+  else if (target > radarScale) radarScale = target;          // expand immediately
+  else radarScale = radarScale * 0.97 + target * 0.03;        // contract gently
+  $('radar-scale').textContent = '±' + Math.round(radarScale);
+
+  // Place each rival: bottom% = 50% + (delta / radarScale) * 50%
+  const strip = $('strip');
+  const present = new Set();
+  for (const r of valid) {
+    present.add(r.slot);
+    let el = document.getElementById('rv' + r.slot);
+    if (!el) {
+      el = document.createElement('div'); el.id = 'rv' + r.slot; el.className = 'rival';
+      el.innerHTML = '<span class="lbl"></span>'; strip.appendChild(el);
+    }
+    const delta = r.dist - dist;
+    const pct = 50 + (delta / radarScale) * 50;
+    el.style.bottom = pct + '%';
+    el.style.display = '';
+    el.className = 'rival' + (delta > 0 ? ' ahead' : '') + (r.crash ? ' crashed' : '');
+    el.querySelector('.lbl').textContent = r.idx;
+  }
+  // hide any marker for a slot we didn't get this frame
+  for (const el of strip.querySelectorAll('.rival')) {
+    const slot = +el.id.slice(2);
+    if (!present.has(slot)) el.style.display = 'none';
+  }
 }
 
 const es = new EventSource('/stream');
@@ -199,15 +259,13 @@ es.onmessage = (e) => {
   $('err').textContent = '';
   cur = d.v;
   if (cur.length !== N) initArrays(cur.length);   // size peak arrays from the data itself
-  updateStrip(cur[DIST]);
+  try { updateStrip(cur[DIST], d.rivals); }
+  catch (err) { console.error('[strip] updateStrip threw:', err); }
+  if (d.watch) renderWatch(d.watch);
   // keep mark button in sync with server
   if (!!d.mark !== markOn) { markOn = !!d.mark; $('mark').textContent = 'MARK: ' + (markOn ? 'ON' : 'off'); $('mark').className = markOn ? 'on' : ''; }
 
-  for (let i = 0; i < N; i++) {
-    const x = cur[i];
-    if (x < lo[i]) lo[i] = x; if (x > hi[i]) hi[i] = x;
-    peak[i] = Math.max(peak[i], Math.abs(x));
-  }
+  for (let i = 0; i < N; i++) peak[i] = Math.max(peak[i], Math.abs(cur[i]));
   // interpreted gauges (auto-scaled to running peak)
   for (const off in KNOWN) {
     const o = +off, i = o / 4, [, kind] = KNOWN[off], x = cur[i], pk = peak[i] || 1;
@@ -225,17 +283,6 @@ es.onmessage = (e) => {
       $('p' + o).style.width = (x >= 0 ? h : 0) + '%'; $('n' + o).style.width = (x < 0 ? h : 0) + '%';
     }
     if (o === 0x2F4) $('v' + o).className = 'val' + (x ? ' crash-on' : '');
-  }
-  // discovery table — throttled to ~10 Hz (208 rows) so gauges + strip stay smooth at full rate
-  if (++frame % 3 === 0) {
-    for (let i = 0; i < N; i++) {
-      $('c' + i).textContent = cur[i];
-      $('lo' + i).textContent = lo[i] === Infinity ? '' : lo[i];
-      $('hi' + i).textContent = hi[i] === -Infinity ? '' : hi[i];
-      $('rg' + i).textContent = (hi[i] - lo[i]) || 0;
-      $('r' + i).className = (hi[i] - lo[i]) ? 'active' : '';
-    }
-    if (sortKey !== 'off') resort();
   }
 };
 es.onerror = () => $('err').textContent = '⚠ stream disconnected — is reader.py running?';

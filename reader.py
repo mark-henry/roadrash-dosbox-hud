@@ -14,7 +14,7 @@ Usage (needs sudo; dosbox-x isn't signed get-task-allow). Be in a loaded race:
     sudo python3 reader.py --print --no-log
 Then open http://localhost:8723/
 """
-import ctypes, struct, sys, subprocess, re, time, json, argparse, threading
+import ctypes, struct, sys, subprocess, re, time, json, argparse, threading, os, atexit, signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -22,6 +22,8 @@ from urllib.parse import urlparse, parse_qs
 PTR_GLOBAL = 0x4642D8           # virtual addr of the dword -> active bike struct
 STRUCT_LEN = 0x340              # bytes of struct to stream (208 dwords)
 NDW = STRUCT_LEN // 4
+RIVAL_STRIDE = 0x32C            # 14-slot rider array: rider[n] = player_phys - n*0x32C
+N_RIVALS = 13
 RAM = 128 * 1024 * 1024
 
 # ---------------------------- mach memory access ----------------------------
@@ -69,7 +71,7 @@ def membase_candidates(pid):
         m = re.search(r'\b([0-9a-f]{6,})-([0-9a-f]{6,})\s+\[([^\]]+)\]', line)
         if not m: continue
         nums = re.findall(r'[\d.]+[KMG]', m.group(3))
-        if not nums or _sizeM(nums[0]) < 100: continue
+        if not nums or _sizeM(nums[0]) < 50: continue           # was 100; guest RAM may show as ~93 MB
         regs.append((_sizeM(nums[-1]), int(m.group(1), 16)))    # (dirty, base)
     regs.sort(reverse=True)                                     # most-dirty first = the real RAM
     bases = [b for _, b in regs]
@@ -103,25 +105,47 @@ MARK = 0
 LOGFH = None
 FIELDS_PRINT = {'speed': 0xEC, 'latL/R': 0xF0, 'bend': 0x128, 'health': 0x2F0, 'crash': 0x2F4}
 
+WATCH_VIRT = []   # extra guest-virtual dword addresses to stream as `watch` dict {hex_addr: value}
+
 def read_struct(mem, cr3):
+    """Returns (player_dwords, rivals[], watch{}). The full 14-slot rider array is one
+    contiguous packed block at stride 0x32C ending at player_phys+0x340; we
+    read it as one chunk and pick a few fields per rival slot."""
     pp = walk(mem.u32, PTR_GLOBAL, cr3)
-    if pp is None: return None
+    if pp is None: return None, None, None
     sl = mem.u32(pp)
     sp = walk(mem.u32, sl, cr3) if sl else None
-    if sp is None: return None
-    data = mem.phys(sp, STRUCT_LEN)
-    if not data or len(data) < STRUCT_LEN: return None
-    return list(struct.unpack_from('<%di' % NDW, data))
+    if sp is None: return None, None, None
+    block_start = sp - N_RIVALS * RIVAL_STRIDE
+    block_len   = N_RIVALS * RIVAL_STRIDE + STRUCT_LEN
+    block = mem.phys(block_start, block_len)
+    if not block or len(block) < block_len: return None, None, None
+    # player is the last slot (n=0); slot n offset within block:
+    def slot(n): return block_len - STRUCT_LEN - n * RIVAL_STRIDE
+    pdata = block[slot(0):slot(0) + STRUCT_LEN]
+    player = list(struct.unpack_from('<%di' % NDW, pdata))
+    rivals = []
+    for n in range(1, N_RIVALS + 1):
+        o = slot(n)
+        dist, hp, crash, idx = struct.unpack_from('<4i', bytes(
+            block[o + 0x1C:o + 0x20] + block[o + 0x2F0:o + 0x2F4]
+          + block[o + 0x2F4:o + 0x2F8] + block[o + 0x328:o + 0x32C]))
+        rivals.append({'slot': n, 'idx': idx, 'dist': dist, 'hp': hp, 'crash': crash})
+    watch = {}
+    for lin in WATCH_VIRT:
+        phy = walk(mem.u32, lin, cr3)
+        watch[f'0x{lin:X}'] = (mem.u32(phy) if phy is not None else None)
+    return player, rivals, watch
 
 def sampler(mem, cr3, hz, do_print):
     global LATEST
     period = 1 / hz
     while True:
-        v = read_struct(mem, cr3)
+        v, rivals, watch = read_struct(mem, cr3)
         if v is None:
             LATEST = {'error': 'struct page not resident (are you in a race?)'}
         else:
-            LATEST = {'v': v, 'mark': MARK, 'n': NDW}
+            LATEST = {'v': v, 'mark': MARK, 'n': NDW, 'rivals': rivals, 'watch': watch}
             if LOGFH:
                 LOGFH.write(('%.3f,%d,' % (time.time(), MARK)) + ','.join(map(str, v)) + '\n')
             if do_print:
@@ -147,6 +171,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HUD.read_bytes(), 'text/html; charset=utf-8')
         elif u.path == '/mtime':
             self._send(str(HUD.stat().st_mtime).encode())
+        elif u.path == '/snapshot':
+            # one-shot JSON of the latest sample — for ad-hoc queries (curl etc.)
+            self._send(json.dumps(LATEST).encode(), 'application/json')
         elif u.path == '/mark':
             MARK = 1 if parse_qs(u.query).get('v', ['0'])[0] == '1' else 0
             self._send(b'ok')
@@ -174,7 +201,14 @@ def main():
     ap.add_argument('--print', dest='do_print', action='store_true')
     ap.add_argument('--no-log', dest='log', action='store_false')
     ap.add_argument('--logfile', default='telemetry.csv')
+    ap.add_argument('--no-marker', dest='marker', action='store_false',
+                    help="don't auto-spawn marker.py (Caps Lock -> /mark)")
+    ap.add_argument('--watch', action='append', default=[],
+                    help="guest-virtual dword addr to stream as `watch.<hex>` (repeatable)")
     a = ap.parse_args()
+    global WATCH_VIRT
+    WATCH_VIRT = [int(w, 16) for w in a.watch]
+    if WATCH_VIRT: print(f"watching: " + ", ".join(f"0x{w:X}" for w in WATCH_VIRT))
 
     pid = a.pid or int(subprocess.check_output(['pgrep', '-f', 'MacOS/dosbox-x']).split()[0])
     mem = Mem(pid)
@@ -201,6 +235,26 @@ def main():
         print(f"logging every dword to {a.logfile} (toggle the mark flag from the HUD)")
 
     threading.Thread(target=sampler, args=(mem, cr3, a.hz, a.do_print), daemon=True).start()
+
+    marker_proc = None
+    if a.marker:
+        # Spawn marker.py in the invoking user's GUI session (drop sudo, because reading
+        # Caps-Lock state via CGEventSourceFlagsState needs the user's WindowServer session,
+        # not root). SUDO_USER is set when we're running under sudo; otherwise just spawn as-is.
+        marker_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'marker.py')
+        if os.path.exists(marker_path):
+            user = os.environ.get('SUDO_USER')
+            cmd = (['sudo', '-u', user, 'python3', marker_path, str(a.port)] if user
+                   else ['python3', marker_path, str(a.port)])
+            try:
+                marker_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                print(f"marker.py spawned (pid {marker_proc.pid}) — Caps Lock toggles mark")
+                atexit.register(lambda p=marker_proc: p.terminate() if p.poll() is None else None)
+                signal.signal(signal.SIGINT,  lambda *_: (marker_proc and marker_proc.terminate(), sys.exit(0)))
+                signal.signal(signal.SIGTERM, lambda *_: (marker_proc and marker_proc.terminate(), sys.exit(0)))
+            except Exception as e:
+                print(f"(couldn't spawn marker.py: {e} — run it manually if you want hotkey marks)")
+
     ThreadingHTTPServer(('127.0.0.1', a.port), Handler).serve_forever()
 
 if __name__ == '__main__':
